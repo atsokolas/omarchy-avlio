@@ -1,0 +1,8 @@
+[Unit]
+Description=Your agent checks in with Avlio
+# Inert until avlioctl login has saved a token.
+ConditionPathExistsGlob=%E/avlio/agent-token*
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/avlio checkin

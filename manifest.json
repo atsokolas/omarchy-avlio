@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "avlio.launcher",
+  "name": "Avlio",
+  "version": "0.2.0",
+  "author": "atsokolas",
+  "description": "Open Avlio’s Wall, Aura, and Worlds.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "AvlioWidget.qml" },
+  "barWidget": {
+    "displayName": "Avlio",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "left",
+    "defaults": { "pinnedWorld": "", "morningDesk": false },
+    "schema": [
+      { "key": "morningDesk", "type": "boolean", "label": "Show Morning Desk (requires web support)", "defaultValue": false },
+      { "key": "pinnedWorld", "type": "string", "label": "Pinned World ID", "defaultValue": "" }
+    ]
+  }
+}

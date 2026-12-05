@@ -1,0 +1,115 @@
+#!/bin/bash
+# Makes Avlio part of this Omarchy machine, once. Optional: the plugin never
+# runs this; you do. Each step checks first, so running it again changes
+# nothing that is already in place, and only what it changes is reported.
+#
+#   avlio-setup            make the changes below
+#   avlio-setup --dry-run  say what it would change, and change nothing
+#   avlio-setup --remove   undo every change it makes
+#
+# It changes only:
+#   - ~/.local/bin/avlio and ~/.local/bin/avlioctl, links to this plugin's bin
+#   - the Avlio launcher entry and its icon
+#   - an avlio link in each agent harness's skills folder, to skill/avlio
+#   - two systemd user timers: the evening check-in and the planet wallpaper
+#   - one line under a "-- Avlio" comment in ~/.config/hypr/bindings.lua
+set -euo pipefail
+
+case ${1:-} in
+  "") MODE=apply ;;
+  --dry-run) MODE=dry ;;
+  --remove) MODE=remove ;;
+  *) echo "usage: avlio-setup [--dry-run | --remove]" >&2; exit 2 ;;
+esac
+
+PLUGIN=$(cd "$(dirname "$0")/.." && pwd)
+CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}
+DATA=${XDG_DATA_HOME:-$HOME/.local/share}
+UNITS=$CONFIG/systemd/user
+BINDINGS=$CONFIG/hypr/bindings.lua
+BINDING='o.bind("SUPER + ALT + A", "Ask Aura", "avlio aura")'
+TIMERS=(avlio-checkin.timer avlio-wallpaper.timer)
+
+changed=0
+# Run a change, or only name it on --dry-run.
+change() {
+  local what=$1; shift
+  changed=1
+  if [[ $MODE == dry ]]; then printf '  would: %s\n' "$what"; return; fi
+  "$@"
+  printf '  %s\n' "$what"
+}
+
+# ---- avlio and avlioctl on your PATH. A copy an earlier ./install left gives
+#      way to the link; any other file of that name is left alone.
+for name in avlio avlioctl; do
+  link=$HOME/.local/bin/$name target=$PLUGIN/bin/$name
+  if [[ $MODE == remove ]]; then
+    [[ -L $link && $(readlink "$link") == "$target" ]] && change "removed $link" rm -f "$link"
+  elif [[ $(readlink "$link" 2>/dev/null) != "$target" ]]; then
+    if [[ -e $link && ! -L $link ]] && ! grep -q Avlio "$link"; then
+      echo "$link exists and is not Avlio's; leaving it alone" >&2; exit 1
+    fi
+    change "linked $link" sh -c 'mkdir -p "$(dirname "$1")" && ln -sfn "$2" "$1"' _ "$link" "$target"
+  fi
+done
+
+# ---- The launcher entry and its icon
+for pair in "avlio.desktop|$DATA/applications/avlio.desktop" "avlio.svg|$DATA/icons/hicolor/scalable/apps/avlio.svg"; do
+  IFS='|' read -r file dest <<<"$pair"
+  if [[ $MODE == remove ]]; then
+    [[ -f $dest ]] && change "removed $dest" rm -f "$dest"
+  elif ! cmp -s "$PLUGIN/$file" "$dest"; then
+    change "installed $dest" install -Dm644 "$PLUGIN/$file" "$dest"
+  fi
+done
+
+# ---- The avlio skill, linked into each agent harness on this machine the way
+#      Omarchy links its own. A folder of your own by the same name wins.
+for dir in ~/.agents/skills ~/.claude/skills ~/.codex/skills ~/.pi/agent/skills ~/.gemini/config/skills ~/.hermes/skills; do
+  link=$dir/avlio
+  if [[ $MODE == remove ]]; then
+    [[ -L $link && $(readlink "$link") == "$PLUGIN/skill/avlio" ]] && change "removed $link" rm -f "$link"
+  elif [[ -d $(dirname "$dir") && $(readlink "$link" 2>/dev/null) != "$PLUGIN/skill/avlio" ]] && [[ ! -e $link || -L $link ]]; then
+    change "linked $link" sh -c 'mkdir -p "$(dirname "$1")" && ln -sfn "$2" "$1"' _ "$link" "$PLUGIN/skill/avlio"
+  fi
+done
+# The copy an earlier ./install linked to instead, in every mode.
+[[ -d $DATA/avlio/skills ]] && change "removed the old copy of the skill in $DATA/avlio" rm -rf "$DATA/avlio/skills"
+
+# ---- The evening check-in, which waits for avlioctl login, and the planet
+#      wallpaper, which waits for avlio wallpaper sign-in.
+reload=0
+for unit in "$PLUGIN"/systemd/avlio-*; do
+  dest=$UNITS/$(basename "$unit")
+  if [[ $MODE == remove ]]; then
+    [[ -f $dest ]] || continue
+    [[ $dest == *.timer ]] && systemctl --user is-enabled -q "$(basename "$dest")" 2>/dev/null &&
+      change "stopped $(basename "$dest")" systemctl --user disable -q --now "$(basename "$dest")"
+    change "removed $dest" rm -f "$dest"; reload=1
+  elif ! cmp -s "$unit" "$dest"; then
+    change "installed $dest" install -Dm644 "$unit" "$dest"; reload=1
+  fi
+done
+(( reload )) && [[ $MODE != dry ]] && systemctl --user daemon-reload
+if [[ $MODE != remove ]]; then
+  for timer in "${TIMERS[@]}"; do
+    systemctl --user is-enabled -q "$timer" 2>/dev/null || change "started $timer" systemctl --user enable -q --now "$timer"
+  done
+fi
+
+# ---- Super+Alt+A asks Aura, under a "-- Avlio" comment
+if [[ $MODE == remove ]]; then
+  [[ -f $BINDINGS ]] && grep -qxF -- "$BINDING" "$BINDINGS" &&
+    change "removed Super+Alt+A from $BINDINGS" sed -i '/^o\.bind("SUPER + ALT + A", "Ask Aura", "avlio aura")$/d; /^$/{N;/^\n-- Avlio$/d;P;D}; /^-- Avlio$/d' "$BINDINGS"
+elif [[ ! -f $BINDINGS ]]; then
+  echo "  skipped Super+Alt+A: $BINDINGS does not exist" >&2
+elif ! grep -qxF -- "$BINDING" "$BINDINGS"; then
+  change "bound Super+Alt+A to Ask Aura" sh -c 'printf "\n-- Avlio\n%s\n" "$2" >>"$1"' _ "$BINDINGS" "$BINDING"
+fi
+
+if (( ! changed )); then
+  echo "  nothing to change"
+elif [[ $MODE == apply ]]; then
+  echo "  Run avlioctl login to start the evening check-in, and avlio wallpaper sign-in for the planet wallpaper."
+fi

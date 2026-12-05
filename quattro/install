@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+mkdir -p build
+(cd build && qmake6 ../quattro.pro && make)
+install -Dm755 ../bin/avlioctl "$HOME/.local/bin/avlioctl"
+install -Dm755 build/avlio-quattro "$HOME/.local/bin/avlio-quattro"
+applications="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+install -Dm644 avlio-quattro.desktop "$applications/avlio-quattro.desktop"
+if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$applications"
+fi

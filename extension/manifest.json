@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Avlio for Omarchy",
+  "version": "1.0.0",
+  "description": "Focus Aura, restore Morning Desk, and show quiet attention status in Omarchy.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoP/0Rm6KEEIqcVMC7CKqNp4cz1vNiZWLR3B+xYCMI4BkM5lLAncBqUEBZkJC4gyQfYPxoPxLSyiBXiHf2sh5rsFHxR3waaKMZ2boMtBmZhlNyQ0d+/5UoRHNVc6e6T9rLb7ZlcfBbSHGYPCVa29nm27w+WSISxjBzyegyetXTia47XHKGUpqmutuG26tY/lVPG5bA2SnfG6tx6T21WI/dDmvau9ix9vRf3SL9qJ78zIx8KVvTa0b4iqI40EiK8NspeWsLL4CqYCWg95KdYzgbRbhobTJEejZU88Dqarq93DpH4LyLXI2xjHI9nZMXGQXxPX5KTCXP/pP89eDQ67A5wIDAQAB",
+  "permissions": [
+    "alarms",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "https://personalos-kappa.vercel.app/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://personalos-kappa.vercel.app/*"
+      ],
+      "js": [
+        "desktop.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

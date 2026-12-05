@@ -1,0 +1,8 @@
+[Unit]
+Description=The Avlio planet as your desktop background
+# Inert until avlio wallpaper sign-in has made its browser profile.
+ConditionPathExists=%S/avlio/wallpaper/profile
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/avlio wallpaper

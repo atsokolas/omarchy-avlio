@@ -1,0 +1,29 @@
+#!/usr/bin/python3
+"""Receive a bounded Avlio route from the local Chromium extension."""
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+header = sys.stdin.buffer.read(4)
+if len(header) != 4:
+    sys.exit(0)
+size = struct.unpack("<I", header)[0]
+if size > 2048:
+    sys.exit(1)
+message = json.loads(sys.stdin.buffer.read(size))
+target = message.get("target")
+pattern = r"/(?:activity|agents/runs/[a-zA-Z0-9_-]{1,180}|dashboard\?desktopQuestion=[a-zA-Z0-9_-]{1,180}#agents-desk)"
+if not isinstance(target, str) or target and not re.fullmatch(pattern, target):
+    sys.exit(1)
+
+runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+with tempfile.NamedTemporaryFile(mode="w", dir=runtime, prefix=".avlio-", delete=False) as output:
+    json.dump({"target": target, "at": int(time.time() * 1000)}, output)
+os.replace(output.name, runtime / "avlio-attention.json")
+reply = b'{"ok":true}'
+sys.stdout.buffer.write(struct.pack("<I", len(reply)) + reply)

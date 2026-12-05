@@ -1,0 +1,11 @@
+[Unit]
+Description=Your agent checks in with Avlio every evening
+
+[Timer]
+# Avlio's default check-in time. The avlio skill moves it to the person's.
+OnCalendar=21:00
+# Catches up at login after the machine slept through it.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

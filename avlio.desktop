@@ -1,0 +1,19 @@
+[Desktop Entry]
+Name=Avlio
+Comment=Open your Wall, Worlds, and Aura
+Type=Application
+Exec=avlio wall
+Icon=avlio
+Terminal=false
+Categories=Office;
+StartupNotify=true
+StartupWMClass=chrome-personalos-kappa.vercel.app__dashboard-Default
+Actions=Aura;Notifications;
+
+[Desktop Action Aura]
+Name=Ask Aura
+Exec=avlio aura
+
+[Desktop Action Notifications]
+Name=Notifications
+Exec=avlio notifications

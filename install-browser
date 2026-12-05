@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+extension="$data/avlio-omarchy/extension"
+host="$data/avlio-omarchy/attention-host"
+native="$config/chromium/NativeMessagingHosts/io.avlio.omarchy.json"
+
+install -Dm755 bin/attention-host "$host"
+for file in manifest.json background.js desktop.js; do
+  install -Dm644 "extension/$file" "$extension/$file"
+done
+jq -n --arg path "$host" --arg id "$(cat extension/id)" '{
+  name: "io.avlio.omarchy", description: "Avlio attention for Omarchy",
+  path: $path, type: "stdio", allowed_origins: ["chrome-extension://" + $id + "/"]
+}' | install -Dm644 /dev/stdin "$native"
+
+python3 - "$config/chromium-flags.conf" "$extension" <<'PY'
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+flags, extension = Path(sys.argv[1]), sys.argv[2]
+original = flags.read_text() if flags.exists() else ""
+lines = original.splitlines()
+switch = "--load-extension="
+matching = [index for index, line in enumerate(lines) if line.startswith(switch)]
+if len(matching) > 1:
+    raise SystemExit("Consolidate the Chromium --load-extension flags before installing Avlio.")
+if matching:
+    index = matching[0]
+    if extension in lines[index][len(switch):].split(","):
+        sys.exit(0)
+    lines[index] += "," + extension
+else:
+    lines.append(switch + extension)
+flags.parent.mkdir(parents=True, exist_ok=True)
+if flags.exists():
+    shutil.copy2(flags, flags.with_name(flags.name + ".avlio-backup." + datetime.now().strftime("%Y%m%d%H%M%S")))
+flags.write_text("\n".join(lines) + "\n")
+PY

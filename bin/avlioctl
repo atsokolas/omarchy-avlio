@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Command-line access to Avlio's named-agent MCP tools."""
+import argparse
+import base64
+import getpass
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import tempfile
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+import webbrowser
+
+HOSTED = "https://personalos-kappa.vercel.app"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "avlio"
+
+
+def configured_origin():
+    """The Avlio this CLI speaks to, as the `avlio` launcher reads it:
+    AVLIO_ORIGIN, else the one line in ~/.config/avlio/origin, else the hosted one."""
+    origin = os.environ.get("AVLIO_ORIGIN") or ((CONFIG / "origin").read_text().strip() if (CONFIG / "origin").is_file() else HOSTED)
+    origin = origin.rstrip("/")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?|http://(localhost|127\.0\.0\.1)(:[0-9]+)?", origin):
+        sys.exit(f"Set the Avlio origin in {CONFIG / 'origin'} or AVLIO_ORIGIN (https, or http on localhost).")
+    return origin
+
+
+ORIGIN = configured_origin()
+ENDPOINT = ORIGIN + "/mcp"
+PROTOCOL = "2025-11-25"
+# One credential per Avlio, so a local instance never borrows the hosted one.
+TOKEN_PATH = CONFIG / ("agent-token" if ORIGIN == HOSTED else "agent-token-" + re.sub(r"[^A-Za-z0-9.-]", "-", ORIGIN.split("://")[1]))
+GROUPS = {
+    "asks": {"list": "asks_list"},
+    "work": {"list": "work_list", "report": "report_work"},
+    "world": {
+        "guide": "worlds_guide", "examples": "world_examples", "list": "world_list",
+        "read": "world_read", "brief": "world_brief", "check": "world_check", "submit": "world_submit", "status": "world_status",
+        "entries": "world_entries", "log": "world_log",
+    },
+    "board": {
+        "summary": "wall_summary", "inspect": "wall_inspect", "preview": "wall_preview",
+        "apply": "wall_apply", "undo": "wall_undo",
+    },
+}
+
+
+class CliError(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, handle, code, message, headers, new_url):
+        return None
+
+
+def request(token, method, params=None, number=1, session=None, protocol=PROTOCOL):
+    payload = {"jsonrpc": "2.0", "method": method}
+    if number is not None:
+        payload["id"] = number
+    if params is not None:
+        payload["params"] = params
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": protocol,
+    }
+    if session:
+        headers["Mcp-Session-Id"] = session
+    message = Request(ENDPOINT, json.dumps(payload, allow_nan=False).encode(), headers)
+    try:
+        with build_opener(NoRedirect()).open(message, timeout=150) as response:
+            session = response.headers.get("Mcp-Session-Id") or session
+            if number is None:
+                return None, session
+            if response.headers.get_content_type() == "text/event-stream":
+                lines = []
+                for raw in response:
+                    line = raw.decode().rstrip("\r\n")
+                    if line.startswith("data:"):
+                        lines.append(line[5:].lstrip())
+                    elif not line and lines:
+                        data = json.loads("\n".join(lines))
+                        if data.get("id") == number:
+                            break
+                        lines.clear()
+                else:
+                    raise CliError("Avlio ended the response before returning a result.")
+            else:
+                data = json.load(response)
+    except HTTPError as error:
+        if error.code in (401, 403):
+            raise CliError("Avlio refused this credential. Run avlioctl login to reauthorize.") from None
+        raise CliError(f"Avlio returned HTTP {error.code}.") from None
+    if "error" in data:
+        raise CliError(data["error"].get("message", "Avlio rejected the request."))
+    if data.get("id") != number or "result" not in data:
+        raise CliError("Avlio returned an unexpected MCP response.")
+    return data["result"], session
+
+
+def invoke(token, method, params=None):
+    initialized, session = request(token, "initialize", {
+        "protocolVersion": PROTOCOL,
+        "capabilities": {},
+        "clientInfo": {"name": "avlioctl", "version": "0.1.0"},
+    })
+    protocol = initialized.get("protocolVersion", PROTOCOL)
+    request(token, "notifications/initialized", number=None, session=session, protocol=protocol)
+    return request(token, method, params, number=2, session=session, protocol=protocol)[0]
+
+
+def oauth_request(path, payload, form=False):
+    body = urlencode(payload) if form else json.dumps(payload)
+    mime = "application/x-www-form-urlencoded" if form else "application/json"
+    req = Request(ORIGIN + path, body.encode(), {"Content-Type": mime, "Accept": "application/json"})
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=20) as response:
+            return json.load(response)
+    except HTTPError as error:
+        raise CliError(f"Avlio OAuth returned HTTP {error.code} for {path}.") from None
+
+
+def browser_login(label, no_browser):
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    callback_path = "/avlio-callback"
+    callback = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            returned_state = query.get("state", [""])[0]
+            if url.path != callback_path or not secrets.compare_digest(state, returned_state):
+                self.send_error(400, "Invalid Avlio callback.")
+                return
+            code = query.get("code", [""])[0]
+            if not code and "error" not in query:
+                self.send_error(400, "Missing Avlio authorization code.")
+                return
+            callback["code"] = code
+            message = b"Avlio authorization received. Return to your terminal."
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(message)))
+            self.end_headers()
+            self.wfile.write(message)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        redirect = f"http://127.0.0.1:{server.server_port}{callback_path}"
+        client = oauth_request("/oauth/register", {
+            "client_name": label,
+            "redirect_uris": [redirect],
+            "token_endpoint_auth_method": "none",
+        })
+        client_id = client.get("client_id")
+        if not isinstance(client_id, str) or not client_id:
+            raise CliError("Avlio did not register the CLI.")
+        authorize = ORIGIN + "/oauth/authorize?" + urlencode({
+            "response_type": "code", "client_id": client_id, "redirect_uri": redirect,
+            "state": state, "code_challenge": challenge, "code_challenge_method": "S256",
+            "scope": "mcp:worlds", "resource": ENDPOINT,
+        })
+        print(f"Approve this Avlio connection in your browser:\n{authorize}", file=sys.stderr, flush=True)
+        if not no_browser:
+            webbrowser.open(authorize)
+        until = time.monotonic() + 240
+        while not callback and (remaining := until - time.monotonic()) > 0:
+            server.timeout = min(remaining, 1)
+            server.handle_request()
+    if "code" not in callback:
+        raise CliError("Avlio login timed out. Run avlioctl login to try again.")
+    if not callback["code"]:
+        raise CliError("Avlio authorization was declined.")
+    token = oauth_request("/oauth/token", {
+        "grant_type": "authorization_code", "client_id": client_id,
+        "redirect_uri": redirect, "code": callback["code"],
+        "code_verifier": verifier, "resource": ENDPOINT,
+    }, form=True).get("access_token")
+    if not isinstance(token, str):
+        raise CliError("Avlio did not issue an access token.")
+    return validate_token(token)
+
+
+def validate_token(token):
+    if not re.fullmatch(r"[a-zA-Z0-9._~-]{1,8192}", token):
+        raise CliError("Expected the token shown by Avlio Settings → Agents.")
+    return token
+
+
+def save_token(token):
+    TOKEN_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=TOKEN_PATH.parent, prefix=".agent-token-", delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(token + "\n")
+            file.flush()
+            os.replace(temporary, TOKEN_PATH)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def load_token():
+    token = os.environ.get("AVLIO_AGENT_TOKEN")
+    if token:
+        return validate_token(token)
+    if not TOKEN_PATH.is_file():
+        raise CliError("Run avlioctl login to authorize this CLI with Avlio.")
+    if TOKEN_PATH.stat().st_mode & 0o077:
+        raise CliError("Avlio agent-token permissions are too broad. Run avlioctl login again.")
+    return validate_token(TOKEN_PATH.read_text().strip())
+
+
+def read_arguments(filename):
+    if filename is None:
+        return {}
+    if filename == "-":
+        value = json.load(sys.stdin)
+    else:
+        with open(filename, encoding="utf-8") as file:
+            value = json.load(file)
+    if not isinstance(value, dict):
+        raise CliError("The tool arguments must be a JSON object.")
+    return value
+
+
+def output(result):
+    data = result.get("structuredContent")
+    content = result.get("content")
+    if data is None and isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
+        raw = content[0].get("text", "")
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = {"text": raw}
+    if data is None:
+        data = content if content is not None else result
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return int(result.get("isError") is True or isinstance(data, dict) and data.get("ok") is False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="group", required=True)
+    login = commands.add_parser("login", help="Authorize the CLI with Avlio in your browser")
+    login.add_argument("--name", default="Avlio CLI", help="Agent name shown on the Wall")
+    mode = login.add_mutually_exclusive_group()
+    mode.add_argument("--no-browser", action="store_true", help="Print the authorization URL")
+    mode.add_argument("--token", action="store_true", help="Enter an existing named agent token privately")
+    commands.add_parser("logout", help="Remove the local token")
+    commands.add_parser("tools", help="List the tools and input schemas available to this agent")
+    for group, actions in GROUPS.items():
+        entry = commands.add_parser(group)
+        sub = entry.add_subparsers(dest="action", required=True)
+        for action, tool in actions.items():
+            command = sub.add_parser(action, help=tool)
+            command.set_defaults(tool=tool)
+            command.add_argument("--input", metavar="FILE", help="JSON arguments file or - for stdin")
+            if tool in ("world_check", "world_submit"):
+                command.add_argument("--source-file", type=Path, help="Read World TSX from a local file")
+    args = parser.parse_args()
+    if args.group == "login":
+        if args.token:
+            if not sys.stdin.isatty():
+                raise CliError("Run login --token in a terminal to enter the token privately.")
+            token = validate_token(getpass.getpass("Avlio agent token: ").strip())
+        else:
+            token = browser_login(args.name, args.no_browser)
+        names = {tool["name"] for tool in invoke(token, "tools/list").get("tools", [])}
+        if not {"wall_inspect", "world_submit", "report_work"}.issubset(names):
+            raise CliError("This credential lacks the named-agent board, World, or work tools.")
+        save_token(token)
+        print('{"authenticated": true}')
+        return 0
+    if args.group == "logout":
+        TOKEN_PATH.unlink(missing_ok=True)
+        print('{"localCredentialRemoved": true}')
+        return 0
+    if args.group == "tools":
+        return output(invoke(load_token(), "tools/list"))
+    fields = read_arguments(args.input)
+    source_file = getattr(args, "source_file", None)
+    if source_file:
+        if "source" in fields or "example" in fields:
+            raise CliError("Provide the World source only once.")
+        fields["source"] = source_file.read_text(encoding="utf-8")
+    if args.tool in {"wall_apply", "world_submit"}:
+        operation = fields.get("operationId")
+        if not isinstance(operation, str) or not operation.strip():
+            raise CliError("Supply a stable operationId in the input JSON and reuse it if retrying.")
+    if args.tool == "wall_apply" and type(fields.get("baseRevision")) is not int:
+        raise CliError("Use the baseRevision returned by board preview in the input JSON.")
+    return output(invoke(load_token(), "tools/call", {"name": args.tool, "arguments": fields}))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (CliError, OSError, ValueError) as error:
+        print(f"avlioctl: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,11 @@
+[Unit]
+Description=Redraws the Avlio planet every hour
+
+[Timer]
+# On the calendar, so a tick skipped before sign-in never stops the next.
+OnCalendar=hourly
+# Catches up at login after the machine slept through it.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

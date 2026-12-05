@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -eu
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/avlio"
+origin=https://personalos-kappa.vercel.app
+if [[ -f "$config/origin" ]]; then
+  origin=$(<"$config/origin")
+fi
+origin=${origin%/}
+
+# The desktop theme, for Avlio to wear (src/lib/omarchy-theme.ts), as fragment
+# parameters in its names for Omarchy's. Only the first hex colour on a line
+# passes, so nothing else reaches the browser's command line.
+theme=$(awk -F'=' '
+  BEGIN { n = split("background=bg lighter_background=surface foreground=text accent=accent selection=border", pairs, " ")
+          for (i = 1; i <= n; i++) { split(pairs[i], kv, "="); name[kv[1]] = kv[2] } }
+  { key = $1; gsub(/[[:space:]]/, "", key) }
+  key in name && match($2, /#[0-9A-Fa-f]{6}/) { printf "&%s=%s", name[key], tolower(substr($2, RSTART + 1, 6)) }
+' "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/current/theme/colors.toml" 2>/dev/null) || true
+
+# Opens a page of Avlio as an app, the theme joined to any fragment it has.
+open_app() {
+  local url=$1
+  [[ -n $theme ]] && url+=$([[ $url == *"#"* ]] && echo "&" || echo "#")omarchy$theme
+  exec omarchy launch webapp "$url" "${@:2}"
+}
+
+fail() {
+  printf '%s\n' "$1" >&2
+  notify-send --app-name=Avlio Avlio "$1" 2>/dev/null || true
+  exit 1
+}
+
+if [[ ! "$origin" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ &&
+      ! "$origin" =~ ^http://(localhost|127\.0\.0\.1)(:[0-9]+)?$ ]]; then
+  fail "Set the Avlio server origin in $config/origin."
+fi
+
+case "${1:-wall}" in
+  wall) route=dashboard; window=wall ;;
+  aura) route=sidekick; query="?desktop=aura"; window=aura ;;
+  morning) route=dashboard; fragment="#morning-desk"; window=morning ;;
+  inbox) route=apps/gtd/board; window=inbox ;;
+  agents) route=dashboard; fragment="#agents-desk"; window=agents ;;
+  notifications) route=notifications; window=notifications ;;
+  attention)
+    runtime="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+    target=$(jq -er --argjson now "$(date +%s%3N)" \
+      'select(.at <= $now and $now - .at < 2400000) | .target' "$runtime/avlio-attention.json" 2>/dev/null) || exit 0
+    if [[ "$target" =~ ^/(activity|agents/runs/[a-zA-Z0-9_-]{1,180}|dashboard\?desktopQuestion=[a-zA-Z0-9_-]{1,180}#agents-desk)$ ]]; then
+      open_app "$origin$target"
+    fi
+    exit 0
+    ;;
+  checkin)
+    # The evening check-in (systemd/avlio-checkin.timer), in a window of its own.
+    # Unwatched, so only a harness that still asks before risky steps runs it,
+    # never one Omarchy launches with approvals skipped.
+    prompt="Check in with Avlio using the avlio skill. Your runner is \"an Omarchy timer on $(uname -n)\"."
+    case $(omarchy-default-agent) in
+      claude) agent=(claude --permission-mode default -- "$prompt") ;;
+      codex) agent=(codex --ask-for-approval on-request -- "$prompt") ;;
+      *) fail "The evening check-in runs Claude Code or Codex with approvals on. Make one your default agent." ;;
+    esac
+    [[ -d $HOME/Work ]] && cd "$HOME/Work"
+    exec omarchy-launch-tui --app-id=avlio-checkin "${agent[@]}"
+    ;;
+  wallpaper)
+    # The desktop background as the planet, turned to what an agent built last
+    # (systemd/avlio-wallpaper.timer). It draws in a browser profile of its own,
+    # signed in once with `avlio wallpaper sign-in`, so no key is kept anywhere.
+    state="${XDG_STATE_HOME:-$HOME/.local/state}/avlio/wallpaper"
+    browser=$(command -v google-chrome-stable || command -v chromium) || fail "The Avlio wallpaper draws in Chrome or Chromium."
+    browse=("$browser" --user-data-dir="$state/profile" --password-store=basic --no-first-run)
+    [[ ${2:-} == sign-in ]] && exec "${browse[@]}" --app="$origin/join"
+
+    # A few bytes that say whether the session still holds. Offline, or with
+    # the sign-in window still open, it tries again at the next tick.
+    said=$("${browse[@]}" --headless --dump-dom "$origin/api/bootstrap?entries=1" 2>/dev/null |
+      sed -n 's/.*<pre[^>]*>\(.*\)<\/pre>.*/\1/p') || exit 0
+    if jq -e '.error | startswith("Sign in")' <<<"$said" >/dev/null 2>&1; then
+      [[ -e $state/signed-out ]] && exit 0
+      touch "$state/signed-out"
+      fail "Sign the Avlio wallpaper in again: avlio wallpaper sign-in"
+    fi
+    rm -f "$state/signed-out"
+    jq -e .versions <<<"$said" >/dev/null 2>&1 || exit 0
+
+    # Drawn at the focused monitor's size, under a new name each time so the
+    # shell takes it as a new background. Where headless has no GPU, the planet
+    # is drawn in software.
+    read -r width height scale < <(hyprctl monitors -j |
+      jq -r 'first(.[] | select(.focused)) | "\(.width / .scale | round) \(.height / .scale | round) \(.scale)"') || exit 0
+    picture="$state/planet-$(date +%s).png"
+    "${browse[@]}" --headless --hide-scrollbars --window-size="$width,$height" --force-device-scale-factor="$scale" --enable-unsafe-swiftshader \
+      --virtual-time-budget=20000 --screenshot="$picture" "$origin/dashboard?desktop=wallpaper" 2>/dev/null
+    [[ -s $picture ]] || exit 0
+    omarchy-theme-bg-set "$picture"
+    find "$state" -maxdepth 1 -name 'planet-*.png' ! -path "$picture" -delete
+    exit 0
+    ;;
+  quattro)
+    command -v avlio-quattro >/dev/null || fail "Avlio Quattro is not installed. Run quattro/install from the Avlio Omarchy integration."
+    exec avlio-quattro
+    ;;
+  world)
+    if [[ ! ${2:-} =~ ^[a-z0-9][a-z0-9-]{0,127}$ ]]; then
+      fail "Choose a World using its Avlio app ID."
+    fi
+    route=apps/$2; window=world-$2
+    ;;
+  *) fail "Usage: avlio [wall|aura|morning|inbox|agents|notifications|quattro|checkin|wallpaper [sign-in]|world APP_ID]" ;;
+esac
+
+# Each entry point has its own app ID so focusing the Wall never swallows
+# a request to open Aura, even if the Wall is already on another workspace.
+app_id="avlio-$window"
+authority=${origin#*://}
+chromium_id="chrome-${authority}__${route//\//_}"
+if [[ -z ${fragment:-} ]] && clients=$(hyprctl -j clients 2>/dev/null); then
+  address=$(jq -r --arg id "$app_id" --arg chromium "$chromium_id-" \
+    'first(.[] | select(.class == $id or (.initialClass | startswith($chromium))) | .address) // empty' <<<"$clients")
+  if [[ "$address" =~ ^0x[[:xdigit:]]+$ ]] &&
+      [[ $(hyprctl dispatch "hl.dsp.focus({ window = \"address:$address\" })") == ok ]]; then
+    exit 0
+  fi
+fi
+
+open_app "$origin/$route${query:-}${fragment:-}" "--class=$app_id"

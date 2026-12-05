@@ -1,0 +1,18 @@
+[Desktop Entry]
+Name=Avlio Quattro
+Comment=Open PersonalOS Worlds and track agent work
+Exec=avlio-quattro
+Icon=avlio
+Type=Application
+Terminal=false
+Categories=Utility;
+Keywords=Avlio;PersonalOS;Agent;World;
+Actions=Palette;Activity;
+
+[Desktop Action Palette]
+Name=Command Palette
+Exec=avlio-quattro --view palette
+
+[Desktop Action Activity]
+Name=Agent Activity
+Exec=avlio-quattro --view activity
