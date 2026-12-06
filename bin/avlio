@@ -116,6 +116,8 @@ esac
 # a request to open Aura, even if the Wall is already on another workspace.
 app_id="avlio-$window"
 authority=${origin#*://}
+# Chromium names an app window by its host alone, without the port.
+authority=${authority%:*}
 chromium_id="chrome-${authority}__${route//\//_}"
 if [[ -z ${fragment:-} ]] && clients=$(hyprctl -j clients 2>/dev/null); then
   address=$(jq -r --arg id "$app_id" --arg chromium "$chromium_id-" \
