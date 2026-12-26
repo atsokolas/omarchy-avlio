@@ -93,6 +93,18 @@ agent moves it when the person picks another check-in time in Avlio. The
 maintenance runs on this machine, so it costs the hosted Avlio nothing but the
 reads and writes the agent makes.
 
+### Start them when you ask
+
+`avlioctl listen` starts Codex, OpenClaw or Claude Code on this computer the
+moment you ask one of them for something in Avlio, instead of at its next
+check-in. It opens your browser once so you can allow it, then asks Avlio every
+15 seconds whether there is something to start; nothing connects to your
+computer. Each start is one turn on that agent's own plan, with its approvals
+on: Codex can use Avlio's tools and read, and nothing else. `--agents codex
+openclaw` limits it to those two. On a Mac, `avlioctl listen --install` keeps it
+running across restarts and `--remove` takes it off again. Revoke it at any
+time in Avlio, Settings, Agents.
+
 ## The planet as your wallpaper
 
 The desktop background can be your Avlio planet, turned to the place an agent

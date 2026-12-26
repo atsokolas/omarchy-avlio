@@ -8,13 +8,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import platform
+import plistlib
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import webbrowser
 
@@ -37,6 +41,8 @@ ENDPOINT = ORIGIN + "/mcp"
 PROTOCOL = "2025-11-25"
 # One credential per Avlio, so a local instance never borrows the hosted one.
 TOKEN_PATH = CONFIG / ("agent-token" if ORIGIN == HOSTED else "agent-token-" + re.sub(r"[^A-Za-z0-9.-]", "-", ORIGIN.split("://")[1]))
+# The one `avlioctl listen` uses: it hears what to start and can do nothing else.
+STARTER_PATH = TOKEN_PATH.with_name(TOKEN_PATH.name.replace("agent", "starter", 1))
 GROUPS = {
     "asks": {"list": "asks_list"},
     "work": {"list": "work_list", "report": "report_work"},
@@ -129,7 +135,7 @@ def oauth_request(path, payload, form=False):
         raise CliError(f"Avlio OAuth returned HTTP {error.code} for {path}.") from None
 
 
-def browser_login(label, no_browser):
+def browser_login(label, no_browser=False, scope="mcp:worlds"):
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
     digest = hashlib.sha256(verifier.encode()).digest()
@@ -174,7 +180,7 @@ def browser_login(label, no_browser):
         authorize = ORIGIN + "/oauth/authorize?" + urlencode({
             "response_type": "code", "client_id": client_id, "redirect_uri": redirect,
             "state": state, "code_challenge": challenge, "code_challenge_method": "S256",
-            "scope": "mcp:worlds", "resource": ENDPOINT,
+            "scope": scope, "resource": ENDPOINT,
         })
         print(f"Approve this Avlio connection in your browser:\n{authorize}", file=sys.stderr, flush=True)
         if not no_browser:
@@ -203,27 +209,197 @@ def validate_token(token):
     return token
 
 
-def save_token(token):
-    TOKEN_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=TOKEN_PATH.parent, prefix=".agent-token-", delete=False) as file:
+def save_token(token, path=TOKEN_PATH):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".agent-token-", delete=False) as file:
         temporary = Path(file.name)
         try:
             file.write(token + "\n")
             file.flush()
-            os.replace(temporary, TOKEN_PATH)
+            os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
 
 def load_token():
     token = os.environ.get("AVLIO_AGENT_TOKEN")
-    if token:
-        return validate_token(token)
-    if not TOKEN_PATH.is_file():
-        raise CliError("Run avlioctl login to authorize this CLI with Avlio.")
-    if TOKEN_PATH.stat().st_mode & 0o077:
-        raise CliError("Avlio agent-token permissions are too broad. Run avlioctl login again.")
-    return validate_token(TOKEN_PATH.read_text().strip())
+    return validate_token(token) if token else read_token(TOKEN_PATH, "avlioctl login")
+
+
+def read_token(path, sign_in):
+    if not path.is_file():
+        raise CliError(f"Run {sign_in} to authorize this computer with Avlio.")
+    if path.stat().st_mode & 0o077:
+        raise CliError(f"{path} can be read by others. Run {sign_in} again.")
+    return validate_token(path.read_text().strip())
+
+
+# ---- Starting this computer's agents when their person asks them something
+#
+# Avlio cannot reach this computer, so this asks it: every few seconds, with a
+# token that hears which agent to start for which ask and nothing else. Each
+# start is one turn of that agent, as the person signed it in, with its
+# approvals on: nobody is there to answer one, so whatever would ask is
+# refused, except Avlio's own tools.
+
+ASK_EVERY_SECONDS = 15
+JOB = "com.avlio.listen"
+AGENT = Path.home() / "Library/LaunchAgents" / f"{JOB}.plist"
+LOG = Path.home() / "Library/Logs/avlio-listen.log"
+# Agents work here, away from the person's projects.
+WORKSHOP = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "avlio" / "turns"
+
+
+def turn_prompt(ask_id):
+    return "\n".join([
+        "You work for me through Avlio, my board. I just asked you something there, and this run is for that one ask.",
+        f"1. Call asks_list on the Avlio MCP server and find askId {ask_id}. If it is not there, or its status is not open, stop: another run has it.",
+        "2. Call report_work with that askId, a short title and status working before anything else, so I can see you started.",
+        "3. Do what I asked. conversation in asks_list is what we said before, so read it first. For a World, call worlds_guide and use the world tools. For a question, the answer is the work.",
+        "4. Call report_work again: done with your answer or what you made in detail, needs_you with the one question you need answered, or failed with why. I read your reply there and nowhere else.",
+        "Use only Avlio's tools for this. Send no messages anywhere else, and don't read or print tokens or credentials.",
+    ])
+
+
+def codex_server():
+    """What Codex calls this Avlio among its MCP servers: people and agents name it differently."""
+    listed = subprocess.run(["codex", "mcp", "list", "--json"], capture_output=True, text=True, timeout=30, check=False)
+    servers = json.loads(listed.stdout) if listed.returncode == 0 else []
+    return next((server["name"] for server in servers if server.get("enabled") and server["transport"].get("url") == ENDPOINT), None)
+
+
+def codex_turn(ask_id):
+    server = codex_server()
+    if not server:
+        raise CliError(f"Codex on this computer is not connected to {ORIGIN}. Connect it in Avlio, Settings, Agents.")
+    # Unattended, Codex refuses every tool that asks for approval, so Avlio's own are approved by name and nothing else is.
+    return ["exec", "--skip-git-repo-check", "--sandbox", "read-only",
+            "-c", f'mcp_servers={{{json.dumps(server)}={{default_tools_approval_mode="approve"}}}}', turn_prompt(ask_id)]
+
+
+# How each agent starts one turn, by the kind Avlio knows it as: its command, and what follows it.
+TURNS = {
+    "codex": ("codex", codex_turn),
+    "openclaw": ("openclaw", lambda ask_id: ["agent", "--agent", "main", "--session-id", f"avlio-{ask_id}", "--message", turn_prompt(ask_id)]),
+    "claude-code": ("claude", lambda ask_id: ["-p", turn_prompt(ask_id), "--allowedTools", "mcp__personalos,mcp__avlio"]),
+}
+
+
+def start_turn(kind, ask_id):
+    command, arguments = TURNS[kind]
+    # Its last words stay on this computer, for when a turn fails.
+    with open(WORKSHOP / f"{kind}.log", "w", encoding="utf-8") as log:
+        return subprocess.Popen([command, *arguments(ask_id)], cwd=WORKSHOP, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+
+def say(line):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), line, flush=True)
+
+
+def hear(token, bell):
+    """What to start now, or None when the bell has not rung since `bell`."""
+    path = "/api/agent-starts" + ("?" + urlencode({"bell": bell}) if bell else "")
+    message = Request(ORIGIN + path, headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+    with build_opener(NoRedirect()).open(message, timeout=30) as response:
+        return None if response.status == 204 else json.load(response)
+
+
+def listen(token, wanted):
+    WORKSHOP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    bell, started, turns = None, set(), {}
+    say(f"Listening to {ORIGIN}.")
+    while True:
+        for turn, process in list(turns.items()):
+            if process.poll() is not None:
+                say(f"{turn[0]} finished {turn[1]}" + (f" with exit {process.returncode}." if process.returncode else "."))
+                del turns[turn]
+        try:
+            heard = hear(token, bell)
+        except HTTPError as error:
+            if error.code == 401:
+                say("Avlio no longer accepts this computer. It stopped listening.")
+                return 0
+            heard = None
+        except (URLError, OSError, ValueError):
+            heard = None  # Offline, or Avlio is restarting: the bell keeps.
+        if heard:
+            bell = heard["bell"]
+            for start in heard["starts"]:
+                turn = (start["agent"], start["askId"])
+                # One start per ask, unless it is the one the person just rang for again.
+                if turn[0] not in wanted or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn[1]) or turn in turns or turn in started and not bell.endswith(f".{turn[1]}"):
+                    continue
+                started.add(turn)
+                try:
+                    turns[turn] = start_turn(*turn)
+                    say(f"{turn[0]} started {turn[1]}.")
+                except (CliError, OSError, ValueError, subprocess.SubprocessError) as error:
+                    say(f"{turn[0]} did not start {turn[1]}: {error}")
+        time.sleep(ASK_EVERY_SECONDS)
+
+
+def computer_name():
+    if sys.platform == "darwin":
+        named = subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True, text=True, check=False).stdout.strip()
+        if named:
+            return named[:60]
+    return platform.node().split(".")[0][:60] or "This computer"
+
+
+def allow_starts(wanted):
+    """The person approves, in their browser, which of this computer's agents Avlio may start."""
+    kinds = [kind for kind, (command, _) in TURNS.items() if kind in wanted and shutil.which(command) and (kind != "codex" or codex_server())]
+    if not kinds:
+        raise CliError(f"None of {', '.join(wanted)} can be started here. Install one and connect it to Avlio first.")
+    save_token(browser_login(computer_name(), scope=" ".join(f"start:{kind}" for kind in kinds)), STARTER_PATH)
+
+
+def launchctl(*command):
+    return subprocess.run(["launchctl", *command], capture_output=True, text=True, check=False)
+
+
+def stop_listening():
+    if not AGENT.exists():
+        return
+    job = f"gui/{os.getuid()}/{JOB}"
+    launchctl("bootout", job)
+    # It leaves in its own time, and launchd refuses a second one until it has.
+    for _ in range(20):
+        if launchctl("print", job).returncode:
+            break
+        time.sleep(0.25)
+    AGENT.unlink()
+
+
+def keep_listening(wanted):
+    """Listens from now on, across restarts, from a copy that outlives the folder this was run from."""
+    if sys.platform != "darwin":
+        raise CliError("--install is for a Mac. Elsewhere, keep `avlioctl listen` running with your own service manager.")
+    allow_starts(wanted)
+    program = Path.home() / "Library/Application Support/Avlio/avlioctl"
+    program.parent.mkdir(parents=True, exist_ok=True)
+    if Path(__file__).resolve() != program:
+        shutil.copy(__file__, program)
+    stop_listening()
+    # launchd knows none of the places agents, and the node some of them run on, install themselves.
+    found = [shutil.which(command) for command in (*(command for command, _ in TURNS.values()), "node")]
+    places = dict.fromkeys([str(Path(command).parent) for command in found if command] + ["/usr/local/bin", "/usr/bin", "/bin"])
+    AGENT.parent.mkdir(parents=True, exist_ok=True)
+    AGENT.write_bytes(plistlib.dumps({
+        "Label": JOB,
+        "ProgramArguments": [sys.executable, str(program), "listen", "--agents", *wanted],
+        "EnvironmentVariables": {"PATH": ":".join(places), "AVLIO_ORIGIN": ORIGIN},
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 60,
+        "StandardOutPath": str(LOG),
+        "StandardErrorPath": str(LOG),
+    }))
+    kept = launchctl("bootstrap", f"gui/{os.getuid()}", str(AGENT))
+    if kept.returncode:
+        raise CliError(f"The Mac did not take the helper: {kept.stderr.strip()}")
+    print('{"listening": true}')
+    return 0
 
 
 def read_arguments(filename):
@@ -263,6 +439,11 @@ def main():
     mode.add_argument("--no-browser", action="store_true", help="Print the authorization URL")
     mode.add_argument("--token", action="store_true", help="Enter an existing named agent token privately")
     commands.add_parser("logout", help="Remove the local token")
+    listener = commands.add_parser("listen", help="Start this computer's agents when you ask them something in Avlio")
+    listener.add_argument("--agents", nargs="+", choices=TURNS, default=list(TURNS), help="Which of this computer's agents to start; all of them if left out")
+    keep = listener.add_mutually_exclusive_group()
+    keep.add_argument("--install", action="store_true", help="Approve it in your browser and keep it running on this Mac")
+    keep.add_argument("--remove", action="store_true", help="Stop, and forget the approval on this computer")
     commands.add_parser("tools", help="List the tools and input schemas available to this agent")
     for group, actions in GROUPS.items():
         entry = commands.add_parser(group)
@@ -291,6 +472,17 @@ def main():
         TOKEN_PATH.unlink(missing_ok=True)
         print('{"localCredentialRemoved": true}')
         return 0
+    if args.group == "listen":
+        if args.install:
+            return keep_listening(args.agents)
+        if args.remove:
+            stop_listening()
+            STARTER_PATH.unlink(missing_ok=True)
+            print('{"listening": false}')
+            return 0
+        if not STARTER_PATH.exists() and sys.stdin.isatty():
+            allow_starts(args.agents)
+        return listen(read_token(STARTER_PATH, "avlioctl listen --install"), args.agents)
     if args.group == "tools":
         return output(invoke(load_token(), "tools/list"))
     fields = read_arguments(args.input)
