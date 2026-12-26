@@ -272,9 +272,11 @@ def codex_turn(ask_id):
     server = codex_server()
     if not server:
         raise CliError(f"Codex on this computer is not connected to {ORIGIN}. Connect it in Avlio, Settings, Agents.")
-    # Unattended, Codex refuses every tool that asks for approval, so Avlio's own are approved by name and nothing else is.
-    return ["exec", "--skip-git-repo-check", "--sandbox", "read-only",
-            "-c", f'mcp_servers={{{json.dumps(server)}={{default_tools_approval_mode="approve"}}}}', turn_prompt(ask_id)]
+    # Nobody watches this turn, so it leaves the person's own settings behind, with every other server, app and plugin
+    # they allowed Codex (mail, a broker), and is given Avlio alone. The sign-ins stay: Codex keeps those apart.
+    alone = ("--ignore-user-config", "--disable", "apps", "--disable", "plugins")
+    return ["exec", *alone, "--skip-git-repo-check", "--sandbox", "read-only",
+            "-c", f'mcp_servers={{{json.dumps(server)}={{url={json.dumps(ENDPOINT)},default_tools_approval_mode="approve"}}}}', turn_prompt(ask_id)]
 
 
 # How each agent starts one turn, by the kind Avlio knows it as: its command, and what follows it.
