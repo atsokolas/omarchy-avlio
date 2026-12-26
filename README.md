@@ -95,16 +95,33 @@ reads and writes the agent makes.
 
 ### Start them when you ask
 
-`avlioctl listen` starts Codex, OpenClaw or Claude Code on this computer the
-moment you ask one of them for something in Avlio, instead of at its next
-check-in. It opens your browser once so you can allow it, then asks Avlio every
-15 seconds whether there is something to start; nothing connects to your
-computer. Each start is one turn on that agent's own plan. Codex runs without
-your other servers, apps and plugins: it can use Avlio's tools and read files,
-and nothing else. OpenClaw runs as you set it up. `--agents codex
+`avlioctl listen` starts Codex, Hermes, OpenClaw or Claude Code on this
+computer when you ask for work or answer a decision in Avlio. It opens your
+browser for approval the first time, then checks Avlio every 15 seconds.
+It needs no incoming connection. A fresh turn reads the reply on the same
+Avlio job, so put the task in the work title and record progress in detail.
+Codex runs in a read-only sandbox with Avlio as its only MCP server. OpenClaw runs as you set it up. `--agents codex
 openclaw` limits it to those two. On a Mac, `avlioctl listen --install` keeps it
 running across restarts and `--remove` takes it off again. Revoke it at any
 time in Avlio, Settings, Agents.
+
+For automatic replies with Hermes and Codex, connect both clients to the
+same Avlio first. Check `hermes mcp list --json` and `codex mcp list --json`.
+Hermes needs exactly one enabled HTTP server with the matching /mcp URL.
+The helper starts a one-shot turn with that server's toolset. Codex uses its
+existing OAuth sign-in. For a private test host you can instead supply
+`--codex-token-file PATH` with the named Codex token for that origin in a
+file only your account can read (mode 600). Keep the token out of the command
+line. A decision turn in Codex receives the work and decision tools only.
+
+For a new setup, run `avlioctl listen --agents hermes codex` in a terminal.
+An existing approval covers only the agents you authorized. To update a
+Mac installation, run `avlioctl listen --install --agents hermes codex`
+and include any other agents you still want it to start. Approve the updated
+list in the browser. The Mac must be awake.
+If a turn fails to start or exits with an error, the helper checks that the
+ask is still open before retrying after 30 seconds, 2 minutes and 5 minutes.
+Each turn uses that agent's plan or its local model.
 
 ## The planet as your wallpaper
 
