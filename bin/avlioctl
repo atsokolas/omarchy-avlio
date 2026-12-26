@@ -269,7 +269,7 @@ def turn_prompt(ask_id, resume_decision=False):
         )
     return "\n".join([
         "You work for me through Avlio, my board. I just asked you something there, and this run is for that one ask.",
-        f"1. Call asks_list on the Avlio MCP server and find askId {ask_id}. If it is not there, or its status is not open, stop: another run has it.",
+        f"1. Call asks_list on the Avlio MCP server and find askId {ask_id}. If it is not there, or is done or withdrawn, stop. If it is taken, that is your own earlier report: carry on with its workId from where it left off.",
         "2. Call report_work with that askId, a short title and status working before anything else, so I can see you started.",
         "3. Do what I asked. conversation in asks_list is what we said before, so read it first. For a World, call worlds_guide and use the world tools. For a question, the answer is the work.",
         "4. Call report_work again: done with your answer or what you made in detail, needs_you with the one question you need answered, or failed with why. I read your reply there and nowhere else.",
